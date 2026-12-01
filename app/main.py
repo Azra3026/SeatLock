@@ -59,3 +59,49 @@ def login(body: Credentials):
 @app.get("/me")
 def me(user=Depends(current_user)):
     return user
+
+class EventIn(BaseModel):
+    name: str = Field(min_length=1, max_length=200)
+    capacity: int = Field(gt=0, le=1_000_000)
+
+
+EVENT_SQL = """
+SELECT e.id, e.name, e.capacity, e.organiser_id,
+  COALESCE((SELECT SUM(h.seats) FROM holds h
+            WHERE h.event_id = e.id AND h.status = 'active' AND h.expires_at > now()), 0)::int AS active_holds,
+  COALESCE((SELECT SUM(b.seats) FROM bookings b
+            WHERE b.event_id = e.id AND b.status = 'confirmed'), 0)::int AS confirmed_bookings
+FROM events e
+"""
+
+
+def with_available(row: dict) -> dict:
+    row["available"] = row["capacity"] - row["active_holds"] - row["confirmed_bookings"]
+    return row
+
+
+@app.post("/events", status_code=201)
+def create_event(body: EventIn, user=Depends(current_user)):
+    with pool.connection() as conn:
+        created = conn.execute(
+            "INSERT INTO events (name, capacity, organiser_id) VALUES (%s, %s, %s) RETURNING id",
+            (body.name.strip(), body.capacity, user["id"]),
+        ).fetchone()
+        row = conn.execute(EVENT_SQL + " WHERE e.id = %s", (created["id"],)).fetchone()
+    return with_available(row)
+
+
+@app.get("/events")
+def list_events(user=Depends(current_user)):
+    with pool.connection() as conn:
+        rows = conn.execute(EVENT_SQL + " ORDER BY e.id").fetchall()
+    return [with_available(r) for r in rows]
+
+
+@app.get("/events/{event_id}")
+def get_event(event_id: int, user=Depends(current_user)):
+    with pool.connection() as conn:
+        row = conn.execute(EVENT_SQL + " WHERE e.id = %s", (event_id,)).fetchone()
+    if not row:
+        raise HTTPException(404, "Event not found")
+    return with_available(row)
