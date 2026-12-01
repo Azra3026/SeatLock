@@ -195,3 +195,61 @@ def confirm_hold(
         ).fetchone()
         conn.execute("UPDATE holds SET status = 'confirmed' WHERE id = %s", (hold_id,))
     return {**booking, "replayed": False}
+
+HOLD_COLS = """id, event_id, user_id, seats, expires_at, created_at,
+  CASE WHEN status = 'active' AND expires_at <= now() THEN 'expired' ELSE status END AS status"""
+
+
+@app.delete("/holds/{hold_id}")
+def cancel_hold(hold_id: int, user=Depends(current_user)):
+    with pool.connection() as conn:
+        hold = conn.execute(
+            "SELECT id, user_id, status FROM holds WHERE id = %s FOR UPDATE", (hold_id,)
+        ).fetchone()
+        if not hold:
+            raise HTTPException(404, "Hold not found")
+        if hold["user_id"] != user["id"]:  # G4: owners only
+            raise HTTPException(403, "This hold belongs to another user")
+        if hold["status"] == "confirmed":
+            raise HTTPException(409, "Hold already confirmed; cancel the booking instead")
+        if hold["status"] == "active":
+            conn.execute("UPDATE holds SET status = 'cancelled' WHERE id = %s", (hold_id,))
+        row = conn.execute(f"SELECT {HOLD_COLS} FROM holds WHERE id = %s", (hold_id,)).fetchone()
+    return row
+
+
+@app.delete("/bookings/{booking_id}")
+def cancel_booking(booking_id: int, user=Depends(current_user)):
+    with pool.connection() as conn:
+        booking = conn.execute(
+            "SELECT * FROM bookings WHERE id = %s FOR UPDATE", (booking_id,)
+        ).fetchone()
+        if not booking:
+            raise HTTPException(404, "Booking not found")
+        if booking["user_id"] != user["id"]:  # G4: owners only
+            raise HTTPException(403, "This booking belongs to another user")
+        if booking["status"] == "confirmed":
+            booking = conn.execute(
+                "UPDATE bookings SET status = 'cancelled' WHERE id = %s RETURNING *", (booking_id,)
+            ).fetchone()
+    return booking
+
+
+@app.get("/me/bookings")
+def my_bookings(user=Depends(current_user)):
+    with pool.connection() as conn:
+        holds = conn.execute(
+            """SELECT h.id, h.event_id, e.name AS event_name, h.seats, h.expires_at, h.created_at,
+                      CASE WHEN h.status = 'active' AND h.expires_at <= now()
+                           THEN 'expired' ELSE h.status END AS status
+               FROM holds h JOIN events e ON e.id = h.event_id
+               WHERE h.user_id = %s ORDER BY h.id DESC""",
+            (user["id"],),
+        ).fetchall()
+        bookings = conn.execute(
+            """SELECT b.id, b.hold_id, b.event_id, e.name AS event_name, b.seats, b.status, b.created_at
+               FROM bookings b JOIN events e ON e.id = b.event_id
+               WHERE b.user_id = %s ORDER BY b.id DESC""",
+            (user["id"],),
+        ).fetchall()
+    return {"holds": holds, "bookings": bookings}
