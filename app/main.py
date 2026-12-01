@@ -1,3 +1,4 @@
+import os
 from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI, HTTPException
@@ -105,3 +106,45 @@ def get_event(event_id: int, user=Depends(current_user)):
     if not row:
         raise HTTPException(404, "Event not found")
     return with_available(row)
+
+HOLD_TTL_SECONDS = int(os.environ.get("HOLD_TTL_SECONDS", "120"))
+MAX_SEATS_PER_HOLD = int(os.environ.get("MAX_SEATS_PER_HOLD", "10"))
+
+
+class HoldIn(BaseModel):
+    seats: int = Field(ge=1, le=MAX_SEATS_PER_HOLD)
+
+
+USAGE_SQL = """
+SELECT
+  COALESCE((SELECT SUM(seats) FROM holds
+            WHERE event_id = %(e)s AND status = 'active' AND expires_at > now()), 0)::int AS active_holds,
+  COALESCE((SELECT SUM(seats) FROM bookings
+            WHERE event_id = %(e)s AND status = 'confirmed'), 0)::int AS confirmed_bookings
+"""
+
+
+@app.post("/events/{event_id}/holds", status_code=201)
+def create_hold(event_id: int, body: HoldIn, user=Depends(current_user)):
+    with pool.connection() as conn:  # one transaction: commits at the end, rolls back on error
+        # G1: lock this event's row. Concurrent holds for the same event queue up here.
+        ev = conn.execute(
+            "SELECT id, capacity FROM events WHERE id = %s FOR UPDATE", (event_id,)
+        ).fetchone()
+        if not ev:
+            raise HTTPException(404, "Event not found")
+
+        # Read usage AFTER getting the lock, so we see everything committed before us.
+        used = conn.execute(USAGE_SQL, {"e": event_id}).fetchone()
+        available = ev["capacity"] - used["active_holds"] - used["confirmed_bookings"]
+        if body.seats > available:
+            raise HTTPException(409, f"Only {max(available, 0)} seats available")
+
+        hold = conn.execute(
+            """INSERT INTO holds (event_id, user_id, seats, expires_at)
+               VALUES (%s, %s, %s, now() + make_interval(secs => %s))
+               RETURNING id, event_id, user_id, seats, status, expires_at""",
+            (event_id, user["id"], body.seats, HOLD_TTL_SECONDS),
+        ).fetchone()
+    hold["ttl_seconds"] = HOLD_TTL_SECONDS
+    return hold
