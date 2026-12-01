@@ -12,7 +12,18 @@ pool = ConnectionPool(
     DATABASE_URL,
     min_size=1,
     max_size=10,
-    kwargs={"row_factory": dict_row, "prepare_threshold": None},
+    timeout=60,
+    max_idle=30,
+    max_lifetime=300,
+    kwargs={
+        "row_factory": dict_row,
+        "prepare_threshold": None,
+        "connect_timeout": 15,
+        "keepalives": 1,
+        "keepalives_idle": 20,
+        "keepalives_interval": 5,
+        "keepalives_count": 3,
+    },
     open=False,
 )
 

@@ -118,7 +118,7 @@ class HoldIn(BaseModel):
 USAGE_SQL = """
 SELECT
   COALESCE((SELECT SUM(seats) FROM holds
-            WHERE event_id = %(e)s AND status = 'active' AND expires_at > now()), 0)::int AS active_holds,
+            WHERE event_id = %(e)s AND status = 'active' AND expires_at > clock_timestamp()), 0)::int AS active_holds,
   COALESCE((SELECT SUM(seats) FROM bookings
             WHERE event_id = %(e)s AND status = 'confirmed'), 0)::int AS confirmed_bookings
 """
@@ -142,7 +142,7 @@ def create_hold(event_id: int, body: HoldIn, user=Depends(current_user)):
 
         hold = conn.execute(
             """INSERT INTO holds (event_id, user_id, seats, expires_at)
-               VALUES (%s, %s, %s, now() + make_interval(secs => %s))
+               VALUES (%s, %s, %s, clock_timestamp() + make_interval(secs => %s))
                RETURNING id, event_id, user_id, seats, status, expires_at""",
             (event_id, user["id"], body.seats, HOLD_TTL_SECONDS),
         ).fetchone()
@@ -158,7 +158,7 @@ def confirm_hold(
     with pool.connection() as conn:
         # Lock the hold row: concurrent confirms of the same hold queue up here.
         hold = conn.execute(
-            """SELECT id, event_id, user_id, seats, status, (expires_at <= now()) AS is_expired
+            """SELECT id, event_id, user_id, seats, status, (expires_at <= clock_timestamp()) AS is_expired
                FROM holds WHERE id = %s FOR UPDATE""",
             (hold_id,),
         ).fetchone()
