@@ -1,4 +1,4 @@
-import os
+from fastapi import Depends, FastAPI, Header, HTTPException
 from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI, HTTPException
@@ -148,3 +148,50 @@ def create_hold(event_id: int, body: HoldIn, user=Depends(current_user)):
         ).fetchone()
     hold["ttl_seconds"] = HOLD_TTL_SECONDS
     return hold
+
+@app.post("/holds/{hold_id}/confirm")
+def confirm_hold(
+    hold_id: int,
+    idempotency_key: str = Header(..., alias="Idempotency-Key", min_length=1, max_length=128),
+    user=Depends(current_user),
+):
+    with pool.connection() as conn:
+        # Lock the hold row: concurrent confirms of the same hold queue up here.
+        hold = conn.execute(
+            """SELECT id, event_id, user_id, seats, status, (expires_at <= now()) AS is_expired
+               FROM holds WHERE id = %s FOR UPDATE""",
+            (hold_id,),
+        ).fetchone()
+        if not hold:
+            raise HTTPException(404, "Hold not found")
+        if hold["user_id"] != user["id"]:  # G4: owners only
+            raise HTTPException(403, "This hold belongs to another user")
+
+        # G3: if this hold already has a booking, a retry with the same key gets it back.
+        existing = conn.execute("SELECT * FROM bookings WHERE hold_id = %s", (hold_id,)).fetchone()
+        if existing:
+            if existing["idempotency_key"] == idempotency_key:
+                return {**existing, "replayed": True}
+            raise HTTPException(409, "Hold already confirmed with a different idempotency key")
+
+        # The same key must not be reused for a different hold.
+        if conn.execute(
+            "SELECT 1 FROM bookings WHERE user_id = %s AND idempotency_key = %s",
+            (user["id"], idempotency_key),
+        ).fetchone():
+            raise HTTPException(409, "Idempotency key already used for a different hold")
+
+        if hold["status"] != "active":
+            raise HTTPException(409, f"Hold is {hold['status']}")
+        if hold["is_expired"]:
+            raise HTTPException(410, "Hold has expired")
+
+        # Turn the hold into a booking in ONE transaction: seats move from
+        # "active holds" to "confirmed bookings" atomically, so none are lost or doubled (G5).
+        booking = conn.execute(
+            """INSERT INTO bookings (hold_id, event_id, user_id, seats, idempotency_key)
+               VALUES (%s, %s, %s, %s, %s) RETURNING *""",
+            (hold_id, hold["event_id"], user["id"], hold["seats"], idempotency_key),
+        ).fetchone()
+        conn.execute("UPDATE holds SET status = 'confirmed' WHERE id = %s", (hold_id,))
+    return {**booking, "replayed": False}
