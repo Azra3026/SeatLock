@@ -4,6 +4,9 @@ from contextlib import asynccontextmanager
 from fastapi import Depends, FastAPI, Header, HTTPException
 from psycopg.errors import UniqueViolation
 from pydantic import BaseModel, Field
+from pathlib import Path
+
+from fastapi.responses import FileResponse
 
 from .db import init_db, pool
 from .security import current_user, hash_password, make_token, verify_password
@@ -95,7 +98,7 @@ def create_event(body: EventIn, user=Depends(current_user)):
 @app.get("/events")
 def list_events(user=Depends(current_user)):
     with pool.connection() as conn:
-        rows = conn.execute(EVENT_SQL + " ORDER BY e.id").fetchall()
+        rows = conn.execute(EVENT_SQL + " ORDER BY e.id DESC").fetchall()
     return [with_available(r) for r in rows]
 
 
@@ -253,3 +256,9 @@ def my_bookings(user=Depends(current_user)):
             (user["id"],),
         ).fetchall()
     return {"holds": holds, "bookings": bookings}
+STATIC_DIR = Path(__file__).parent.parent / "static"
+
+
+@app.get("/", include_in_schema=False)
+def index():
+    return FileResponse(STATIC_DIR / "index.html")

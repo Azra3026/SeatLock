@@ -1,0 +1,151 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SeatLock</title>
+<style>
+  body { font-family: system-ui, sans-serif; max-width: 880px; margin: 2rem auto; padding: 0 1rem; color: #1a1a1a; }
+  h1 { margin-bottom: 0; }
+  section { border: 1px solid #ddd; border-radius: 8px; padding: 1rem; margin: 1rem 0; }
+  input, button { padding: .45rem .7rem; margin: .15rem; font-size: 1rem; }
+  button { cursor: pointer; }
+  table { width: 100%; border-collapse: collapse; }
+  td, th { padding: .45rem; border-bottom: 1px solid #eee; text-align: left; }
+  .err { color: #b00020; } .ok { color: #0a7d33; } .muted { color: #666; font-size: .9rem; }
+</style>
+</head>
+<body>
+<h1>SeatLock</h1>
+<p class="muted">Limited-capacity event booking</p>
+<div id="msg"></div>
+
+<section id="auth">
+  <input id="email" placeholder="email">
+  <input id="password" type="password" placeholder="password (6+ characters)">
+  <button onclick="auth('login')">Log in</button>
+  <button onclick="auth('signup')">Sign up</button>
+</section>
+
+<div id="app" hidden>
+  <p>Signed in as <b id="who"></b> <button onclick="logout()">Log out</button></p>
+
+  <section>
+    <h3>Create an event</h3>
+    <input id="ename" placeholder="Event name">
+    <input id="ecap" type="number" min="1" placeholder="Capacity">
+    <button onclick="addEvent()">Create</button>
+  </section>
+
+  <section>
+    <h3>Events <span class="muted">(availability updates live)</span></h3>
+    <table id="events"></table>
+  </section>
+
+  <section>
+    <h3>My bookings</h3>
+    <table id="mine"></table>
+  </section>
+</div>
+
+<script>
+let token = localStorage.getItem('token');
+let me = JSON.parse(localStorage.getItem('me') || 'null');
+const keys = JSON.parse(localStorage.getItem('keys') || '{}');  // hold id -> idempotency key, reused on every retry
+const $ = id => document.getElementById(id);
+const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+
+function say(text, ok) { $('msg').innerHTML = `<p class="${ok ? 'ok' : 'err'}">${esc(text)}</p>`; }
+
+async function api(path, opt = {}) {
+  const res = await fetch(path, {
+    ...opt,
+    headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: 'Bearer ' + token } : {}), ...(opt.headers || {}) },
+  });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const d = body.detail;
+    throw new Error(typeof d === 'string' ? d : JSON.stringify(d) || res.statusText);
+  }
+  return body;
+}
+
+async function auth(kind) {
+  try {
+    const b = await api('/auth/' + kind, { method: 'POST', body: JSON.stringify({ email: $('email').value, password: $('password').value }) });
+    token = b.token; me = b.user;
+    localStorage.setItem('token', token); localStorage.setItem('me', JSON.stringify(me));
+    say('Welcome!', true); show();
+  } catch (e) { say(e.message); }
+}
+
+function logout() { localStorage.clear(); token = null; location.reload(); }
+
+async function addEvent() {
+  try {
+    await api('/events', { method: 'POST', body: JSON.stringify({ name: $('ename').value, capacity: +$('ecap').value }) });
+    $('ename').value = ''; $('ecap').value = ''; refresh();
+  } catch (e) { say(e.message); }
+}
+
+async function hold(id) {
+  const n = +prompt('How many seats?', '1');
+  if (!n) return;
+  try {
+    await api(`/events/${id}/holds`, { method: 'POST', body: JSON.stringify({ seats: n }) });
+    say('Seats held. Confirm before the timer runs out.', true);
+  } catch (e) { say(e.message); }
+  refresh();
+}
+
+async function confirmHold(id) {
+  keys[id] = keys[id] || crypto.randomUUID();
+  localStorage.setItem('keys', JSON.stringify(keys));
+  try {
+    await api(`/holds/${id}/confirm`, { method: 'POST', headers: { 'Idempotency-Key': keys[id] } });
+    say('Booking confirmed!', true);
+  } catch (e) { say(e.message); }
+  refresh();
+}
+
+async function cancelHold(id) { try { await api('/holds/' + id, { method: 'DELETE' }); say('Hold cancelled.', true); } catch (e) { say(e.message); } refresh(); }
+async function cancelBooking(id) { try { await api('/bookings/' + id, { method: 'DELETE' }); say('Booking cancelled.', true); } catch (e) { say(e.message); } refresh(); }
+
+async function refresh() {
+  if (!token) return;
+  try {
+    const events = await api('/events');
+    $('events').innerHTML =
+      '<tr><th>Event</th><th>Capacity</th><th>Held</th><th>Booked</th><th>Available</th><th></th></tr>' +
+      events.map(e => `<tr><td>${esc(e.name)}</td><td>${e.capacity}</td><td>${e.active_holds}</td><td>${e.confirmed_bookings}</td>
+        <td><b>${e.available}</b></td>
+        <td><button ${e.available < 1 ? 'disabled' : ''} onclick="hold(${e.id})">Hold seats</button></td></tr>`).join('');
+
+    const mine = await api('/me/bookings');
+    const holdRows = mine.holds.filter(h => h.status !== 'confirmed').map(h => {
+      const left = Math.max(0, Math.round((new Date(h.expires_at) - Date.now()) / 1000));
+      const active = h.status === 'active';
+      return `<tr><td>Hold</td><td>${esc(h.event_name)}</td><td>${h.seats}</td>
+        <td>${h.status}${active ? ` (${left}s left)` : ''}</td>
+        <td>${active ? `<button onclick="confirmHold(${h.id})">Confirm</button><button onclick="cancelHold(${h.id})">Cancel</button>` : ''}</td></tr>`;
+    }).join('');
+    const bookingRows = mine.bookings.map(b => `<tr><td>Booking</td><td>${esc(b.event_name)}</td><td>${b.seats}</td>
+      <td>${b.status}</td><td>${b.status === 'confirmed' ? `<button onclick="cancelBooking(${b.id})">Cancel</button>` : ''}</td></tr>`).join('');
+    $('mine').innerHTML = '<tr><th>Type</th><th>Event</th><th>Seats</th><th>Status</th><th></th></tr>' + holdRows + bookingRows;
+  } catch (e) {
+    if (/token|Unknown user/i.test(e.message)) logout();
+  }
+}
+
+function show() {
+  $('auth').hidden = !!token;
+  $('app').hidden = !token;
+  if (me) $('who').textContent = me.email;
+  refresh();
+}
+
+show();
+setInterval(refresh, 3000);
+</script>
+</body>
+</html>
