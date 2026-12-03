@@ -1,15 +1,18 @@
 import os
 from contextlib import asynccontextmanager
-
-from fastapi import Depends, FastAPI, Header, HTTPException
-from psycopg.errors import UniqueViolation
-from pydantic import BaseModel, Field
 from pathlib import Path
 
+from fastapi import Depends, FastAPI, Header, HTTPException, Response
 from fastapi.responses import FileResponse
+from psycopg.errors import UniqueViolation
+from pydantic import BaseModel, Field
 
 from .db import init_db, pool
 from .security import current_user, hash_password, make_token, verify_password
+
+HOLD_TTL_SECONDS = int(os.environ.get("HOLD_TTL_SECONDS", "120"))
+MAX_SEATS_PER_HOLD = int(os.environ.get("MAX_SEATS_PER_HOLD", "10"))
+STATIC_DIR = Path(__file__).parent.parent / "static"
 
 
 @asynccontextmanager
@@ -21,6 +24,8 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="SeatLock", lifespan=lifespan)
 
+
+# ---------------------------------------------------------------- auth
 
 class Credentials(BaseModel):
     email: str = Field(min_length=3, max_length=254, pattern=r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
@@ -37,11 +42,12 @@ def health():
 @app.post("/auth/signup", status_code=201)
 def signup(body: Credentials):
     email = body.email.strip().lower()
+    password_hash = hash_password(body.password)  # hash before taking a pooled connection
     try:
         with pool.connection() as conn:
             user = conn.execute(
                 "INSERT INTO users (email, password_hash) VALUES (%s, %s) RETURNING id, email",
-                (email, hash_password(body.password)),
+                (email, password_hash),
             ).fetchone()
     except UniqueViolation:
         raise HTTPException(409, "Email already registered")
@@ -64,11 +70,15 @@ def login(body: Credentials):
 def me(user=Depends(current_user)):
     return user
 
+
+# ---------------------------------------------------------------- events
+
 class EventIn(BaseModel):
     name: str = Field(min_length=1, max_length=200)
     capacity: int = Field(gt=0, le=1_000_000)
 
 
+# G5: availability is always derived from the tables, never from a stored counter.
 EVENT_SQL = """
 SELECT e.id, e.name, e.capacity, e.organiser_id,
   COALESCE((SELECT SUM(h.seats) FROM holds h
@@ -110,9 +120,8 @@ def get_event(event_id: int, user=Depends(current_user)):
         raise HTTPException(404, "Event not found")
     return with_available(row)
 
-HOLD_TTL_SECONDS = int(os.environ.get("HOLD_TTL_SECONDS", "120"))
-MAX_SEATS_PER_HOLD = int(os.environ.get("MAX_SEATS_PER_HOLD", "10"))
 
+# ---------------------------------------------------------------- holds
 
 class HoldIn(BaseModel):
     seats: int = Field(ge=1, le=MAX_SEATS_PER_HOLD)
@@ -130,7 +139,7 @@ SELECT
 @app.post("/events/{event_id}/holds", status_code=201)
 def create_hold(event_id: int, body: HoldIn, user=Depends(current_user)):
     with pool.connection() as conn:  # one transaction: commits at the end, rolls back on error
-        # G1: lock this event's row. Concurrent holds for the same event queue up here.
+        # G1: lock this event's row. Concurrent holds/confirms for the same event queue up here.
         ev = conn.execute(
             "SELECT id, capacity FROM events WHERE id = %s FOR UPDATE", (event_id,)
         ).fetchone()
@@ -152,6 +161,7 @@ def create_hold(event_id: int, body: HoldIn, user=Depends(current_user)):
     hold["ttl_seconds"] = HOLD_TTL_SECONDS
     return hold
 
+
 @app.post("/holds/{hold_id}/confirm")
 def confirm_hold(
     hold_id: int,
@@ -159,16 +169,21 @@ def confirm_hold(
     user=Depends(current_user),
 ):
     with pool.connection() as conn:
-        # Lock the hold row: concurrent confirms of the same hold queue up here.
+        head = conn.execute("SELECT event_id, user_id FROM holds WHERE id = %s", (hold_id,)).fetchone()
+        if not head:
+            raise HTTPException(404, "Hold not found")
+        if head["user_id"] != user["id"]:  # G4: owners only
+            raise HTTPException(403, "This hold belongs to another user")
+
+        # Lock order is always event -> hold (create_hold only takes the event lock),
+        # so deadlocks are impossible. Holding the event lock means no other hold can
+        # grab these seats between our expiry check and our commit.
+        conn.execute("SELECT id FROM events WHERE id = %s FOR UPDATE", (head["event_id"],))
         hold = conn.execute(
             """SELECT id, event_id, user_id, seats, status, (expires_at <= clock_timestamp()) AS is_expired
                FROM holds WHERE id = %s FOR UPDATE""",
             (hold_id,),
         ).fetchone()
-        if not hold:
-            raise HTTPException(404, "Hold not found")
-        if hold["user_id"] != user["id"]:  # G4: owners only
-            raise HTTPException(403, "This hold belongs to another user")
 
         # G3: if this hold already has a booking, a retry with the same key gets it back.
         existing = conn.execute("SELECT * FROM bookings WHERE hold_id = %s", (hold_id,)).fetchone()
@@ -198,6 +213,7 @@ def confirm_hold(
         ).fetchone()
         conn.execute("UPDATE holds SET status = 'confirmed' WHERE id = %s", (hold_id,))
     return {**booking, "replayed": False}
+
 
 HOLD_COLS = """id, event_id, user_id, seats, expires_at, created_at,
   CASE WHEN status = 'active' AND expires_at <= now() THEN 'expired' ELSE status END AS status"""
@@ -256,9 +272,15 @@ def my_bookings(user=Depends(current_user)):
             (user["id"],),
         ).fetchall()
     return {"holds": holds, "bookings": bookings}
-STATIC_DIR = Path(__file__).parent.parent / "static"
 
+
+# ---------------------------------------------------------------- web page
 
 @app.get("/", include_in_schema=False)
 def index():
     return FileResponse(STATIC_DIR / "index.html")
+
+
+@app.get("/favicon.ico", include_in_schema=False)
+def favicon():
+    return Response(status_code=204)
