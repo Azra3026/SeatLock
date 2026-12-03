@@ -15,6 +15,7 @@ pool = ConnectionPool(
     timeout=60,
     max_idle=30,
     max_lifetime=300,
+    check=ConnectionPool.check_connection,
     kwargs={
         "row_factory": dict_row,
         "prepare_threshold": None,

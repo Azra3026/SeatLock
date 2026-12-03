@@ -143,8 +143,8 @@ def test_g5_books_reconcile_after_mixed_activity(tokens):
     for i, (token, hold_id) in enumerate(ok):
         with client(token) as c:
             if i < 3:  # confirm three holds
-                r = c.post(f"/holds/{hold_id}/confirm", headers={"Idempotency-Key": f"k{i}"})
-                assert r.status_code == 200
+                r = c.post(f"/holds/{hold_id}/confirm", headers={"Idempotency-Key": uuid.uuid4().hex})
+                assert r.status_code == 200, r.text
                 booking_ids.append(r.json()["id"])
             elif i == 3:  # cancel one hold
                 assert c.delete(f"/holds/{hold_id}").status_code == 200
@@ -156,3 +156,52 @@ def test_g5_books_reconcile_after_mixed_activity(tokens):
     assert ev["confirmed_bookings"] == 4
     assert ev["active_holds"] == 4
     assert ev["available"] == ev["capacity"] - ev["active_holds"] - ev["confirmed_bookings"] == 4
+
+def test_basic_endpoints_and_validation(tokens):
+    email = f"{uuid.uuid4().hex}@test.dev"
+    with client() as c:
+        assert c.get("/me").status_code == 401
+        assert c.get("/events").status_code == 401
+        assert c.post("/auth/signup", json={"email": "bad", "password": "secret123"}).status_code == 422
+        assert c.post("/auth/signup", json={"email": email, "password": "secret123"}).status_code == 201
+        assert c.post("/auth/signup", json={"email": email, "password": "secret123"}).status_code == 409
+        assert c.post("/auth/login", json={"email": email, "password": "wrongpass"}).status_code == 401
+        r = c.post("/auth/login", json={"email": email, "password": "secret123"})
+        assert r.status_code == 200 and "token" in r.json()
+    with client(tokens[0]) as c:
+        assert c.get("/me").status_code == 200
+        assert c.get("/events").status_code == 200
+        assert c.post("/events", json={"name": "x", "capacity": 0}).status_code == 422
+        assert c.get("/events/999999").status_code == 404
+        assert c.post("/events/999999/holds", json={"seats": 1}).status_code == 404
+    event_id = new_event(tokens[0], 3)
+    assert hold(tokens[1], event_id, 0).status_code == 422
+    assert hold(tokens[1], event_id, 50).status_code == 422
+
+
+def test_cancel_flows_return_seats(tokens):
+    organiser, user = tokens[0], tokens[1]
+    event_id = new_event(organiser, 2)
+
+    # cancel a hold: seats come back, repeating is safe, a cancelled hold can't be confirmed
+    hold_id = hold(user, event_id, 2).json()["id"]
+    assert get_event(organiser, event_id)["available"] == 0
+    with client(user) as c:
+        assert c.delete(f"/holds/{hold_id}").json()["status"] == "cancelled"
+        assert c.delete(f"/holds/{hold_id}").status_code == 200
+        assert c.post(f"/holds/{hold_id}/confirm", headers={"Idempotency-Key": "c1"}).status_code == 409
+    assert get_event(organiser, event_id)["available"] == 2
+
+    # confirm a hold, see it in "my bookings", then cancel the booking: seats come back
+    hold_id = hold(user, event_id, 2).json()["id"]
+    with client(user) as c:
+        assert c.post(f"/holds/{hold_id}/confirm").status_code == 422  # key header is required
+        r = c.post(f"/holds/{hold_id}/confirm", headers={"Idempotency-Key": "c2"})
+        assert r.status_code == 200
+        booking_id = r.json()["id"]
+        mine = c.get("/me/bookings").json()
+        assert any(b["id"] == booking_id for b in mine["bookings"])
+    assert get_event(organiser, event_id)["available"] == 0
+    with client(user) as c:
+        assert c.delete(f"/bookings/{booking_id}").json()["status"] == "cancelled"
+    assert get_event(organiser, event_id)["available"] == 2
